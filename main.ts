@@ -39,8 +39,13 @@ function grow() {
   outBuf = bigger;
   out = new Uint8Array(bigger.buffer, bigger.byteOffset, bigger.length);
 }
-// "XX INVALID\n", " VALID\n", " INVALID\n" as byte templates.
-const XX = [88, 88, 32, 73, 78, 86, 65, 76, 73, 68, 10];
+// Write "XX INVALID\n" unrolled: junk-heavy tests take this path for
+// two lines in five, so it should not pay a loop or a template copy.
+function writeXX() {
+  out[p++] = 88; out[p++] = 88; out[p++] = 32; out[p++] = 73;
+  out[p++] = 78; out[p++] = 86; out[p++] = 65; out[p++] = 76;
+  out[p++] = 73; out[p++] = 68; out[p++] = 10;
+}
 
 let i = 0;
 while (i < n) {
@@ -61,14 +66,14 @@ while (i < n) {
     c = b[i];
     while (c === 32) c = b[++i];
     if (c === 10 || i >= n) { // empty / spaces-only line
-      for (let k = 0; k < 11; k++) out[p++] = XX[k];
+      writeXX();
       i++;
       continue;
     }
     cc0 = c;
     if (cc0 >= 97 && cc0 <= 122) cc0 -= 32;
     if (cc0 < 65 || cc0 > 90) {
-      for (let k = 0; k < 11; k++) out[p++] = XX[k];
+      writeXX();
       while (i < n && b[i] !== 10) i++;
       i++;
       continue;
@@ -79,7 +84,7 @@ while (i < n) {
     cc1 = c;
     if (cc1 >= 97 && cc1 <= 122) cc1 -= 32;
     if (i >= n || cc1 < 65 || cc1 > 90) {
-      for (let k = 0; k < 11; k++) out[p++] = XX[k];
+      writeXX();
       while (i < n && b[i] !== 10) i++;
       i++;
       continue;
@@ -120,7 +125,9 @@ while (i < n) {
       if (rem > 10000000) rem %= 97;
     }
     if (valid) {
-      const head = ((cc0 - 55) * 100 + (cc1 - 55)) * 100 + d0 * 10 + d1;
+      // Six-digit head: (cc0-55)*10000 + (cc1-55)*100 + check digits,
+      // with the constant folded: cc0*10000 + cc1*100 - 555500.
+      const head = cc0 * 10000 + cc1 * 100 - 555500 + d0 * 10 + d1;
       valid = len >= 15 && (rem * 1000000 + head) % 97 === 1;
     }
   }
