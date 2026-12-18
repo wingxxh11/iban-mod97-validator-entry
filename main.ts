@@ -13,9 +13,11 @@
 // step through a 256-entry single-byte table (packed
 // multiplier<<6 | value) covers letters, and a single-byte path
 // covers the rest. No 64K pair table is built at startup. The
-// running value is reduced mod 97 only once it passes 10^5, so
-// before every step it is at most 10^5 and after at most
-// 10^5*10^4+9999 < 2^30: always a small integer, never a double.
+// running value is reduced mod 97 after every chunk step, so
+// before every step it is below 97 and after at most
+// 96*10^4+9999 < 2^20: always a small integer, never a double,
+// and the reduction needs no threshold branch (measured faster
+// than deferring it behind a compare on every step).
 // The head (two letters + two check digits) folds in at the end:
 // with 10^6 mod 97 = 27 and 100 mod 97 = 3 the final test is one
 // small Barrett reduction, exactly the brief's move-first-four-
@@ -53,9 +55,9 @@ function grow() {
   out = new Uint8Array(bigger.buffer, bigger.byteOffset, bigger.length);
 }
 function writeXX() {
-  out[p++] = 88; out[p++] = 88; out[p++] = 32; out[p++] = 73;
-  out[p++] = 78; out[p++] = 86; out[p++] = 65; out[p++] = 76;
-  out[p++] = 73; out[p++] = 68; out[p++] = 10;
+  out[p] = 88; out[p + 1] = 88; out[p + 2] = 32; out[p + 3] = 73;
+  out[p + 4] = 78; out[p + 5] = 86; out[p + 6] = 65; out[p + 7] = 76;
+  out[p + 8] = 73; out[p + 9] = 68; out[p + 10] = 10; p += 11;
 }
 
 let i = 0;
@@ -116,15 +118,15 @@ while (i < n) {
     while (i < n) {
       if (i + 3 < n) {
         const w = b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24);
-        if ((w & 0xf0f0f0f0) === 0x30303030 &&
+        const x = w ^ 0x30303030;
+        if ((x & 0xf0f0f0f0) === 0 &&
             ((w + 0x06060606) & 0xf0f0f0f0) === 0x30303030) {
-          const x = w ^ 0x30303030;
           len += 4;
           i += 4;
           if (len > 34) { valid = false; break; }
           const q = ((x & 0x00ff00ff) * 10) + ((x >> 8) & 0x00ff00ff);
           rem = rem * 10000 + ((q & 65535) * 100 + (q >>> 16));
-          if (rem > 100000) rem %= 97;
+          rem %= 97;
           continue;
         }
         const c0 = b[i];
@@ -137,8 +139,9 @@ while (i < n) {
             len += 2;
             i += 2;
             if (len > 34) { valid = false; break; }
-            rem = rem * ((e1 >> 6) * (e2 >> 6)) + ((e1 & 63) * (e2 >> 6) + (e2 & 63));
-            if (rem > 100000) rem %= 97;
+            const m2 = e2 >> 6;
+            rem = rem * ((e1 >> 6) * m2) + ((e1 & 63) * m2 + (e2 & 63));
+            rem %= 97;
             continue;
           }
         }
@@ -152,12 +155,12 @@ while (i < n) {
       const s = tab[c];
       if (s === 0) { valid = false; break; }
       rem = rem * (s >> 6) + (s & 63);
-      if (rem > 100000) rem %= 97;
+      rem %= 97;
     }
     if (valid) {
       // (rem*10^6 + head) mod 97, head = v0 v1 check as six digits:
       // = 27*(rem mod 97) + 9*v0 + 3*v1 + check (mod 97), v = cc-55.
-      const t = (rem % 97) * 27 + 9 * (cc0 - 55) + 3 * (cc1 - 55) + d0 * 10 + d1;
+      const t = rem * 27 + 9 * (cc0 - 55) + 3 * (cc1 - 55) + d0 * 10 + d1;
       valid = len >= 15 && t - ((t * 2703) >> 18) * 97 === 1;
     }
   }
@@ -165,15 +168,15 @@ while (i < n) {
     while (i < n && b[i] !== 10) i++;
     i++;
   }
-  out[p++] = cc0;
-  out[p++] = cc1;
+  out[p] = cc0;
+  out[p + 1] = cc1;
   if (valid) {
-    out[p++] = 32; out[p++] = 86; out[p++] = 65; out[p++] = 76;
-    out[p++] = 73; out[p++] = 68; out[p++] = 10;
+    out[p + 2] = 32; out[p + 3] = 86; out[p + 4] = 65; out[p + 5] = 76;
+    out[p + 6] = 73; out[p + 7] = 68; out[p + 8] = 10; p += 9;
   } else {
-    out[p++] = 32; out[p++] = 73; out[p++] = 78; out[p++] = 86;
-    out[p++] = 65; out[p++] = 76; out[p++] = 73; out[p++] = 68;
-    out[p++] = 10;
+    out[p + 2] = 32; out[p + 3] = 73; out[p + 4] = 78; out[p + 5] = 86;
+    out[p + 6] = 65; out[p + 7] = 76; out[p + 8] = 73; out[p + 9] = 68;
+    out[p + 10] = 10; p += 11;
   }
 }
 writeFileSync(outputDir + "/" + name.slice(0, -2) + "out", outBuf.subarray(0, p));
