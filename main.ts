@@ -1,40 +1,37 @@
 // Fastest Bulk IBAN Checksum Validator in Node.
 //
-// Repair challenger: the body is consumed two bytes at a time. A
-// 64K-entry pair table maps each ordered byte pair to a packed
-// multiplier<<12 | value (a digit contributes one decimal digit, a
-// letter two: A=10 .. Z=35, so a pair multiplies the running value
-// by 100, 1000 or 10000 and adds at most 3535); a zero entry means at
-// least one byte is not alphanumeric and the single-byte path sorts
-// out spaces, newlines and junk. The running value is reduced mod 97
-// only once it passes 10^5, so before every pair step it is at most
-// 10^5 and after at most 10^5*10^4+3535 < 2^30: always a small
-// integer, never a double, and most pairs cost one table read, one
-// multiply and one add for two characters. The head (two letters +
-// two check digits) folds in at the end as a fixed six-digit number,
-// exactly the brief's move-first-four-to-the-end rearrangement.
-// Lines already known invalid are skipped straight to their newline.
-// Answers go into one preallocated buffer written once at the end.
+// SWAR digit-chunk scan: the body is consumed four bytes at a time
+// when all four are digits (the common case). The four bytes form
+// one 32-bit word; every byte is a digit exactly when its high
+// nibble is 3 both before and after adding 6 to each byte (a carry
+// out of a byte only happens from a byte whose high nibble was not
+// 3, so it can only turn an already-failing word into another
+// failing one). XOR with 0x30303030 turns the digit bytes into
+// 0..9 and two lane multiplies extract the chunk value. A chunk
+// that is not four digits is sorted out cheaply first: a leading
+// space or newline is handled at once, otherwise a two-character
+// step through a 256-entry single-byte table (packed
+// multiplier<<6 | value) covers letters, and a single-byte path
+// covers the rest. No 64K pair table is built at startup. The
+// running value is reduced mod 97 only once it passes 10^5, so
+// before every step it is at most 10^5 and after at most
+// 10^5*10^4+9999 < 2^30: always a small integer, never a double.
+// The head (two letters + two check digits) folds in at the end:
+// with 10^6 mod 97 = 27 and 100 mod 97 = 3 the final test is one
+// small Barrett reduction, exactly the brief's move-first-four-
+// to-the-end rearrangement. Lines already known invalid are
+// skipped straight to their newline. Answers go into one
+// preallocated buffer written once at the end. Startup builds only
+// the 256-entry table: no pair table, no module loader beyond the
+// CommonJS require Node gives a plain main.ts.
 
-import { readFileSync, writeFileSync, readdirSync } from "node:fs";
+const { readFileSync, writeFileSync, readdirSync } = require("node:fs");
 
 // Single-byte table packed mult<<6 | value; 0 = not alphanumeric.
 const tab = new Array(256).fill(0);
-const codes = [];
-for (let c = 48; c <= 57; c++) { tab[c] = (10 << 6) | (c - 48); codes.push(c); }
-for (let c = 65; c <= 90; c++) { tab[c] = (100 << 6) | (c - 55); codes.push(c); }
-for (let c = 97; c <= 122; c++) { tab[c] = (100 << 6) | (c - 87); codes.push(c); }
-
-// Pair table over the 62 alphanumeric bytes only: 3844 fills, so the
-// table build never scans the 61K pairs that stay zero.
-const pair = new Array(65536).fill(0);
-for (let x = 0; x < 62; x++) {
-  const a = codes[x], ea = tab[a], ma = ea >> 6, va = ea & 63;
-  for (let y = 0; y < 62; y++) {
-    const b = codes[y], eb = tab[b], mb = eb >> 6;
-    pair[a | (b << 8)] = ((ma * mb) << 12) | (va * mb + (eb & 63));
-  }
-}
+for (let c = 48; c <= 57; c++) tab[c] = (10 << 6) | (c - 48);
+for (let c = 65; c <= 90; c++) tab[c] = (100 << 6) | (c - 55);
+for (let c = 97; c <= 122; c++) tab[c] = (100 << 6) | (c - 87);
 
 const inputDir = process.env.MAKEFUN_INPUT_DIR || "/input";
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
@@ -43,9 +40,8 @@ const raw = readFileSync(inputDir + "/" + name);
 const b = new Uint8Array(raw.buffer, raw.byteOffset, raw.length);
 const n = b.length;
 // Answers run 9 or 11 bytes per line against input lines averaging
-// 17+ bytes even for junk, so 3n/4 covers nearly every mix (measured
-// faster than n or the old 2n: less allocator and page-touch work)
-// and the grow path covers empty-line floods.
+// 17+ bytes even for junk, so 3n/4 covers nearly every mix and the
+// grow path covers empty-line floods.
 let outBuf = Buffer.allocUnsafe((n * 3 >> 2) + 64);
 let out = new Uint8Array(outBuf.buffer, outBuf.byteOffset, outBuf.length);
 let p = 0;
@@ -118,14 +114,34 @@ while (i < n) {
   let len = 4;
   if (valid) {
     while (i < n) {
-      const e = i + 1 < n ? pair[b[i] | (b[i + 1] << 8)] : 0;
-      if (e !== 0) {
-        len += 2;
-        i += 2;
-        if (len > 34) { valid = false; break; }
-        rem = rem * (e >> 12) + (e & 4095);
-        if (rem > 100000) rem %= 97;
-        continue;
+      if (i + 3 < n) {
+        const w = b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24);
+        if ((w & 0xf0f0f0f0) === 0x30303030 &&
+            ((w + 0x06060606) & 0xf0f0f0f0) === 0x30303030) {
+          const x = w ^ 0x30303030;
+          len += 4;
+          i += 4;
+          if (len > 34) { valid = false; break; }
+          const q = ((x & 0x00ff00ff) * 10) + ((x >> 8) & 0x00ff00ff);
+          rem = rem * 10000 + ((q & 65535) * 100 + (q >>> 16));
+          if (rem > 100000) rem %= 97;
+          continue;
+        }
+        const c0 = b[i];
+        if (c0 === 32) { i++; continue; }
+        if (c0 === 10) { i++; break; }
+        const e1 = tab[c0];
+        if (e1 !== 0) {
+          const e2 = tab[b[i + 1]];
+          if (e2 !== 0) {
+            len += 2;
+            i += 2;
+            if (len > 34) { valid = false; break; }
+            rem = rem * ((e1 >> 6) * (e2 >> 6)) + ((e1 & 63) * (e2 >> 6) + (e2 & 63));
+            if (rem > 100000) rem %= 97;
+            continue;
+          }
+        }
       }
       c = b[i];
       if (c === 10) { i++; break; }
@@ -139,8 +155,10 @@ while (i < n) {
       if (rem > 100000) rem %= 97;
     }
     if (valid) {
-      const head = cc0 * 10000 + cc1 * 100 - 555500 + d0 * 10 + d1;
-      valid = len >= 15 && ((rem % 97) * 1000000 + head) % 97 === 1;
+      // (rem*10^6 + head) mod 97, head = v0 v1 check as six digits:
+      // = 27*(rem mod 97) + 9*v0 + 3*v1 + check (mod 97), v = cc-55.
+      const t = (rem % 97) * 27 + 9 * (cc0 - 55) + 3 * (cc1 - 55) + d0 * 10 + d1;
+      valid = len >= 15 && t - ((t * 2703) >> 18) * 97 === 1;
     }
   }
   if (!valid && (i === 0 || b[i - 1] !== 10)) {
