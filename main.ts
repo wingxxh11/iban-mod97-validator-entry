@@ -12,12 +12,16 @@
 // space or newline is handled at once, otherwise a two-character
 // step through a 256-entry single-byte table (packed
 // multiplier<<6 | value) covers letters, and a single-byte path
-// covers the rest. No 64K pair table is built at startup. The
-// running value is reduced mod 97 after every chunk step, so
-// before every step it is below 97 and after at most
-// 96*10^4+9999 < 2^20: always a small integer, never a double,
-// and the reduction needs no threshold branch (measured faster
-// than deferring it behind a compare on every step).
+// covers the rest. No 64K pair table is built at startup.
+// Modular-multiplier reduction: the table packs the multiplier
+// already reduced mod 97 (digit 10, letter 100 mod 97 = 3), and
+// a four-digit chunk folds as rem*9 + pair01*3 + pair23 because
+// 10^4 mod 97 = 9 and 100 mod 97 = 3. The running value is
+// reduced mod 97 after every step, so before every step it is
+// below 97 and the largest value ever reduced is 9740 (two
+// letters): always a small integer, never a double, and every
+// division operand is about 100x smaller than the naive
+// rem*10000+chunk form, with no threshold branch.
 // The head (two letters + two check digits) folds in at the end:
 // with 10^6 mod 97 = 27 and 100 mod 97 = 3 the final test is one
 // small Barrett reduction, exactly the brief's move-first-four-
@@ -29,11 +33,11 @@
 
 const { readFileSync, writeFileSync, readdirSync } = require("node:fs");
 
-// Single-byte table packed mult<<6 | value; 0 = not alphanumeric.
+// Single-byte table packed (mult mod 97)<<6 | value; 0 = junk.
 const tab = new Array(256).fill(0);
 for (let c = 48; c <= 57; c++) tab[c] = (10 << 6) | (c - 48);
-for (let c = 65; c <= 90; c++) tab[c] = (100 << 6) | (c - 55);
-for (let c = 97; c <= 122; c++) tab[c] = (100 << 6) | (c - 87);
+for (let c = 65; c <= 90; c++) tab[c] = (3 << 6) | (c - 55);
+for (let c = 97; c <= 122; c++) tab[c] = (3 << 6) | (c - 87);
 
 const inputDir = process.env.MAKEFUN_INPUT_DIR || "/input";
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
@@ -125,7 +129,7 @@ while (i < n) {
           i += 4;
           if (len > 34) { valid = false; break; }
           const q = ((x & 0x00ff00ff) * 10) + ((x >> 8) & 0x00ff00ff);
-          rem = rem * 10000 + ((q & 65535) * 100 + (q >>> 16));
+          rem = rem * 9 + (q & 65535) * 3 + (q >>> 16);
           rem %= 97;
           continue;
         }
