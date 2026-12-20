@@ -163,8 +163,11 @@ while (i < n) {
     }
     if (valid) {
       // (rem*10^6 + head) mod 97, head = v0 v1 check as six digits:
-      // = 27*(rem mod 97) + 9*v0 + 3*v1 + check (mod 97), v = cc-55.
-      const t = rem * 27 + 9 * (cc0 - 55) + 3 * (cc1 - 55) + d0 * 10 + d1;
+      // = 27*(rem mod 97) + 9*v0 + 3*v1 + check (mod 97), v = cc-55,
+      // and 9*55+3*55 = 660 folds both offsets into one subtraction.
+      // t stays in [120, 3111], where (t*2703)>>18 is exact Barrett
+      // division by 97 (2703 = ceil(2^18/97)).
+      const t = rem * 27 + 9 * cc0 + 3 * cc1 + d0 * 10 + d1 - 660;
       valid = len >= 15 && t - ((t * 2703) >> 18) * 97 === 1;
     }
   }
